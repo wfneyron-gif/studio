@@ -126,7 +126,7 @@ body:not([data-layout=l]) #pFiles{width:auto;flex:1;border-right:0}
       <div id="msgs"></div>
       <div id="agentBar">
         <span class="lbl">Агент / Роль</span>
-        <select class="inp" id="agentSel"><option value="">Без агента</option><option value="__claude">Все правила (CLAUDE.md)</option></select>
+        <select class="inp" id="agentSel"><option value="__claude">Оркестратор (CLAUDE.md)</option><option value="">Без агента</option></select>
         <button class="btn" id="bAgents" title="Обновить список агентов из GitHub">⟳</button>
       </div>
       <div id="composer">
@@ -249,7 +249,7 @@ $('#mSave').onclick = () => {
     agentsRepo: $('#s_agentsRepo').value.trim() || DEFAULTS.agentsRepo
   };
   lsSet('studio.settings', S); closeSettings(); toast('Настройки сохранены');
-  if (source === 'github') loadGhProjects();
+  if (source === 'github') loadGhProjects(undefined, true);
   if (prevAgents !== S.agentsRepo || prevTok !== S.ghToken) loadAgents();
 };
 $('#mClose').onclick = $('#mCancel').onclick = closeSettings;
@@ -395,7 +395,7 @@ async function gh(path, opt = {}) {
   }
   return r.status === 204 ? null : r.json();
 }
-async function loadGhProjects(select) {
+async function loadGhProjects(select, autoOpen) {
   const sel = $('#ghSelect');
   try {
     const items = await gh(`/repos/${repoPath()}/contents/`);
@@ -403,6 +403,10 @@ async function loadGhProjects(select) {
     sel.innerHTML = '<option value="">— выберите проект —</option>' + dirs.map(d => `<option>${esc(d)}</option>`).join('');
     const want = select || lsGet('studio.lastProject', '');
     if (want && dirs.includes(want)) sel.value = want;
+    if (autoOpen && !projectName) { // автозагрузка: последний открытый проект, иначе первый в списке
+      const first = sel.value || dirs[0];
+      if (first) { sel.value = first; await openGhProject(first); }
+    }
   } catch (e) { toast(e.message, true); sel.innerHTML = '<option value="">(ошибка загрузки)</option>'; }
 }
 async function pool(items, n, fn) {
@@ -470,8 +474,8 @@ const agentCache = new Map();        // sha -> text
 
 function renderAgents() {
   const sel = $('#agentSel');
-  const want = sel.value || lsGet('studio.agent', '');
-  sel.innerHTML = '<option value="">Без агента</option><option value="__claude">Все правила (CLAUDE.md)</option>' +
+  const want = sel.value || lsGet('studio.agent', '__claude');
+  sel.innerHTML = '<option value="__claude">Оркестратор (CLAUDE.md)</option><option value="">Без агента</option>' +
     agents.map(a => `<option value="${esc('agent:' + a.path)}">${esc(a.name)}</option>`).join('');
   sel.value = want;
   if (sel.value !== want) sel.value = '';
@@ -649,12 +653,17 @@ const SYSTEM = [
   '- If the request needs no code changes, answer in plain text without file or patch tags.'
 ].join('\n');
 
-const OPS_RE_SRC = '<(file|patch)\\s+path="([^"]*)"[^>]*>([\\s\\S]*?)(<\\/\\1>|$)';
+const OPS_RE_SRC = '<(file|patch)\\s+path="([^"]*)"[^>]*>([\\s\\S]*?)(<\\/\\1>|$)|<delegate\\b((?:\\s+\\w+="[^"]*")+)\\s*\\/?>';
 
 function renderAsst(raw) {
   let html = '', idx = 0, m; const re = new RegExp(OPS_RE_SRC, 'g');
   while ((m = re.exec(raw))) {
     html += esc(raw.slice(idx, m.index));
+    if (m[5] !== undefined) { // <delegate .../>
+      const a = attrsOf(m[5]);
+      html += `<span class="chip">⚡ делегирует: ${esc(a.agent || '?')} <span>${esc(a.files || '')}</span></span>`;
+      idx = m.index + m[0].length; continue;
+    }
     const done = m[4] !== '';
     if (m[1] === 'patch') {
       const k = (m[3].match(/<search>/g) || []).length;
@@ -757,84 +766,199 @@ async function* sse(resp) {
   }
 }
 
-async function send() {
-  if (busy) { abortCtl && abortCtl.abort(); return; }
-  const text = $('#prompt').value.trim(); if (!text) return;
-  if (!projectName) return toast('Сначала откройте или создайте проект', true);
-  if (!S.apiKey || !S.baseUrl) { toast('Заполните Base URL и API Key', true); return openSettings(); }
-  busy = true; abortCtl = new AbortController(); $('#bSend').textContent = '■ Стоп';
-  // подгружаем выбранного агента (до очистки поля ввода)
-  let agent = null;
-  try { agent = await getAgentPrompt(); }
-  catch (e) { toast('Агент: ' + e.message, true); busy = false; abortCtl = null; $('#bSend').textContent = 'Отправить'; return; }
-  $('#prompt').value = '';
-  addMsg('u', esc(text) + (agent ? `<br><span class="muted" style="font-size:12px">🎭 ${esc(agent.label)}</span>` : ''));
-  const bubble = addMsg('a', '<span class="muted">…</span>');
-  const ctx = filesContext();
-  const agentTxt = agent ? agentBlock(agent) : '';
-  const hist = messages.slice(-HIST_PAIRS * 2);
-  const reqMsgs = [...hist, { role: 'user', content: text }];
-  let raw = '', usage = null, stop = '', raf = 0;
-  const paint = () => { raf = 0; bubble.innerHTML = renderAsst(raw) || '<span class="muted">…</span>'; const b = $('#msgs'); b.scrollTop = b.scrollHeight; };
+/* ---- вызов модели: общий для оркестратора и субагентов ----
+   blocks: [{text, cache?}] — системный промпт; messages: [{role, content}] */
+async function callModel({ blocks, messages: msgs, maxTokens, onText }) {
+  const base = S.baseUrl.replace(/\/+$/, '');
+  let url, headers, body;
+  if (S.format === 'anthropic') {
+    url = base.replace(/\/v1$/, '') + '/v1/messages';
+    headers = { 'content-type': 'application/json', 'x-api-key': S.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
+    const system = blocks.map(b => { const o = { type: 'text', text: b.text }; if (S.cache && b.cache) o.cache_control = { type: 'ephemeral' }; return o; });
+    body = { model: S.model, max_tokens: maxTokens, stream: true, system, messages: msgs };
+  } else {
+    url = base + '/chat/completions';
+    headers = { 'content-type': 'application/json', Authorization: 'Bearer ' + S.apiKey };
+    body = { model: S.model, max_tokens: maxTokens, stream: true, stream_options: { include_usage: true },
+      messages: [{ role: 'system', content: blocks.map(b => b.text).join('\n\n') }, ...msgs] };
+  }
+  let text = '', usage = null, stop = '', aborted = false;
   try {
-    let url, headers, body;
-    const base = S.baseUrl.replace(/\/+$/, '');
-    if (S.format === 'anthropic') {
-      url = base.replace(/\/v1$/, '') + '/v1/messages';
-      headers = { 'content-type': 'application/json', 'x-api-key': S.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
-      const sys = [{ type: 'text', text: SYSTEM }];
-      if (agentTxt) sys.push({ type: 'text', text: agentTxt });
-      sys.push({ type: 'text', text: ctx });
-      if (S.cache) sys[sys.length - 1].cache_control = { type: 'ephemeral' };
-      body = { model: S.model, max_tokens: S.maxTokens, stream: true, system: sys, messages: reqMsgs };
-    } else {
-      url = base + '/chat/completions';
-      headers = { 'content-type': 'application/json', Authorization: 'Bearer ' + S.apiKey };
-      body = { model: S.model, max_tokens: S.maxTokens, stream: true, stream_options: { include_usage: true },
-        messages: [{ role: 'system', content: SYSTEM + (agentTxt ? '\n\n' + agentTxt : '') + '\n\n' + ctx }, ...reqMsgs] };
-    }
-    const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: abortCtl.signal });
+    const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: abortCtl && abortCtl.signal });
     if (!resp.ok) { let t = ''; try { t = await resp.text(); } catch {} throw new Error(`API ${resp.status}: ${t.slice(0, 500)}`); }
     for await (const ev of sse(resp)) {
       if (S.format === 'anthropic') {
         if (ev.type === 'message_start') { const u = ev.message.usage || {}; usage = { inp: u.input_tokens || 0, cr: u.cache_read_input_tokens || 0, cw: u.cache_creation_input_tokens || 0, out: u.output_tokens || 0 }; }
-        else if (ev.type === 'content_block_delta' && ev.delta && ev.delta.text) { raw += ev.delta.text; if (!raf) raf = requestAnimationFrame(paint); }
+        else if (ev.type === 'content_block_delta' && ev.delta && ev.delta.text) { text += ev.delta.text; onText && onText(text); }
         else if (ev.type === 'message_delta') { if (ev.usage) { usage = usage || { inp: 0, cr: 0, cw: 0, out: 0 }; if (ev.usage.output_tokens != null) usage.out = ev.usage.output_tokens; if (ev.usage.input_tokens) usage.inp = ev.usage.input_tokens; } if (ev.delta && ev.delta.stop_reason) stop = ev.delta.stop_reason; }
         else if (ev.type === 'error') throw new Error(ev.error && ev.error.message || 'API error');
       } else {
         const ch = ev.choices && ev.choices[0];
-        if (ch && ch.delta && ch.delta.content) { raw += ch.delta.content; if (!raf) raf = requestAnimationFrame(paint); }
+        if (ch && ch.delta && ch.delta.content) { text += ch.delta.content; onText && onText(text); }
         if (ch && ch.finish_reason) stop = ch.finish_reason === 'length' ? 'max_tokens' : ch.finish_reason;
         if (ev.usage) { const cached = (ev.usage.prompt_tokens_details && ev.usage.prompt_tokens_details.cached_tokens) || 0;
           usage = { inp: Math.max(0, (ev.usage.prompt_tokens || 0) - cached), cr: cached, cw: 0, out: ev.usage.completion_tokens || 0 }; }
       }
     }
-    if (raf) cancelAnimationFrame(raf); paint();
-  } catch (e) {
-    if (raf) cancelAnimationFrame(raf);
-    if (e.name === 'AbortError') { paint(); bubble.insertAdjacentHTML('beforeend', '<br><span class="muted">[остановлено]</span>'); }
-    else { bubble.className = 'msg e'; bubble.textContent = e.message; if (!raw) { $('#prompt').value = text; } busy = false; $('#bSend').textContent = 'Отправить'; abortCtl = null; if (!raw) return; }
+  } catch (e) { if (e.name === 'AbortError') aborted = true; else throw e; }
+  if (!usage) {
+    const inLen = blocks.reduce((s, b) => s + b.text.length, 0) + msgs.reduce((s, m) => s + m.content.length, 0);
+    usage = { inp: Math.round(inLen / 3.5), cr: 0, cw: 0, out: Math.round(text.length / 3.5), est: true };
   }
-  // usage accounting (estimate if gateway returned nothing)
-  if (!usage) usage = { inp: Math.round((SYSTEM.length + agentTxt.length + ctx.length + text.length) / 3.5), cr: 0, cw: 0, out: Math.round(raw.length / 3.5), est: true };
-  addUsage(usage);
-  // apply files and patches
-  const { list, errors, stats } = resolveOps(parseOps(raw));
-  if (stop === 'max_tokens') addNote('⚠ Ответ обрезан по лимиту токенов — последний блок мог не сохраниться. Увеличьте Max tokens в настройках.');
-  let histAnswer = stripOps(raw) || '(нет ответа)';
-  if (errors.length) histAnswer += '\n[не применено: ' + errors.join('; ') + ']';
-  messages.push({ role: 'user', content: text }, { role: 'assistant', content: histAnswer });
-  messages = messages.slice(-HIST_PAIRS * 2);
-  if (list.length) {
-    const n = await applyFiles(list);
-    const parts = [];
-    if (stats.files) parts.push(`перезаписано: ${stats.files}`);
-    if (stats.patches) parts.push(`патчей: ${stats.patches}`);
-    addNote(`✓ Обновлено файлов: ${n} (${list.map(f => f.path).join(', ')})${parts.length ? ' — ' + parts.join(', ') : ''}` + (source === 'github' ? ' — не сохранено в GitHub' : ' — записано на диск'));
-  }
-  if (errors.length) addNote('⚠ Не применено (файл не изменён):\n• ' + errors.join('\n• ') + '\nПопросите модель повторить правку.');
-  busy = false; abortCtl = null; $('#bSend').textContent = 'Отправить';
+  return { text, usage, stop, aborted };
 }
+
+/* ====================== orchestration (<delegate>) ====================== */
+const MAX_SUB = 4;               // макс. вызовов субагентов за один запрос пользователя
+const MAX_STEPS = MAX_SUB + 2;   // защита от зацикливания оркестратора
+const SUB_FILE_CAP = 150000;     // макс. символов одного файла, передаваемого субагенту
+const DELEGATE_RE_SRC = '<delegate\\b((?:\\s+\\w+="[^"]*")+)\\s*\\/?>';
+const attrsOf = s => { const o = {}; s.replace(/(\w+)="([^"]*)"/g, (m, k, v) => { o[k] = v; return m; }); return o; };
+function parseDelegates(raw) {
+  const clean = raw.replace(/<(file|patch)\s+path="[^"]*"[^>]*>[\s\S]*?(<\/\1>|$)/g, ''); // теги внутри файлов и патчей не считаем
+  const out = [], re = new RegExp(DELEGATE_RE_SRC, 'g'); let m;
+  while ((m = re.exec(clean))) {
+    const a = attrsOf(m[1]);
+    out.push({ agent: (a.agent || '').trim(), files: (a.files || '').split(',').map(s => s.trim()).filter(Boolean), task: (a.task || '').trim() });
+  }
+  return out;
+}
+const orchMeta = new Map();      // sha -> {desc, body}
+function parseFrontmatter(t) {
+  const m = t.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/); if (!m) return { desc: '', body: t };
+  const d = m[1].match(/^description:\s*(.*)$/m);
+  return { desc: d ? d[1].replace(/^["']|["']$/g, '').trim() : '', body: t.slice(m[0].length) };
+}
+// Map: имя агента -> {desc, body}; null, если в репозитории агентов нет .md
+async function loadOrchMeta() {
+  if (!agents.length) return null;
+  const map = new Map();
+  await pool(agents, 4, async a => {
+    let m = orchMeta.get(a.sha);
+    if (!m) { m = parseFrontmatter(await fetchMd(a.path, a.sha)); orchMeta.set(a.sha, m); }
+    map.set(a.name, m);
+  });
+  return map;
+}
+function orchRuntime(o) {
+  const list = [...o].map(([n, a]) => `- ${n}: ${a.desc || '(no description)'}`).join('\n');
+  return `=== STUDIO RUNTIME (overrides any tool references in the rules above) ===
+- You have no Agent tool and no shell. You change files ONLY with ${LT}file> / ${LT}patch> blocks as described in the STRICT OUTPUT FORMAT, and call subagents ONLY with a self-closing tag:
+  ${LT}delegate agent="agent-name" files="index.html,style.css" task="specific task / checklist" />
+- Available subagents (file name = agent name):
+${list}
+- When design, layout, SEO or release-audit review is needed (including mandatory steps from the rules, e.g. seo-specialist before a release), end your reply with one or more ${LT}delegate /> tags and write nothing after them. Studio runs the subagent automatically and returns its report to you in a ${LT}delegate_result> message; then apply fixes via ${LT}file> / ${LT}patch> blocks or give the user a final report.
+- files: 1–5 relative paths that exist in the project, never the whole project. task: a concrete checklist. Do not use double quotes inside attribute values (use «» or single quotes).
+- At most ${MAX_SUB} subagent calls per user request in total. Do not delegate edits of 1–2 files — do them yourself.
+- Subagent reports are advisory: separate real technical blockers from paperwork and apply only what is justified.
+- Apply protocol step 1 (3–5 questions and a plan) only to a new non-trivial task; skip it for follow-ups after "Ок" and for small edits.
+- The "few short sentences" limit in the output format does not apply to your questions, plans and final reports.`;
+}
+const SUB_NOTE = `You are running as a subagent inside a browser studio. You cannot run tools, a browser or edit files. You get a task and the contents of selected project files. Do a static review and return a concise report: findings by severity and, for each fix, the file path and an exact code snippet or replacement. Do NOT output ${LT}file>, ${LT}patch> or ${LT}delegate> tags. Answer in Russian.`;
+
+async function runSubagent(name, d, o) {
+  const wrap = (st, txt) => `${LT}delegate_result agent="${name}" status="${st}">\n${txt}\n${LT}/delegate_result>\n`;
+  const info = o.get(name);
+  if (!info) { addNote(`⚠ Неизвестный субагент «${name}»`); return { xml: wrap('error', `Unknown agent. Available: ${[...o.keys()].join(', ')}`) }; }
+  const notes = []; let fc = '';
+  if (d.files.length > 5) notes.push('only the first 5 files were passed');
+  for (const p of d.files.slice(0, 5)) {
+    const sp = safePath(p);
+    if (sp && files.has(sp)) {
+      let c = files.get(sp); if (c.length > SUB_FILE_CAP) { c = c.slice(0, SUB_FILE_CAP) + '\n…[truncated]'; notes.push(sp + ' truncated'); }
+      fc += `${LT}file path="${sp}">\n${c}\n${LT}/file>\n`;
+    } else notes.push('file not found: ' + p);
+  }
+  const el = addMsg('a', `⚡ Субагент [${esc(name)}] проверяет проект...`);
+  const content = `Task: ${d.task || '(not specified)'}\n\n${notes.length ? 'Notes: ' + notes.join('; ') + '\n\n' : ''}<project name="${projectName}">\n${fc}</project>`;
+  try {
+    const res = await callModel({
+      blocks: [{ text: info.body + '\n\n' + SUB_NOTE, cache: true }],
+      messages: [{ role: 'user', content }], maxTokens: Math.min(S.maxTokens, 8000),
+      onText: t => { el.innerHTML = `⚡ Субагент [${esc(name)}] проверяет проект... <span class="muted">${t.length} симв.</span>`; }
+    });
+    addUsage(res.usage);
+    el.innerHTML = `⚡ Субагент [${esc(name)}] ${res.aborted ? 'остановлен' : 'завершил проверку'}<details><summary class="muted" style="cursor:pointer">Показать отчёт</summary>${esc(res.text)}</details>`;
+    return { xml: wrap(res.aborted ? 'aborted' : 'ok', res.text), aborted: res.aborted };
+  } catch (e) {
+    el.className = 'msg e'; el.textContent = `Субагент [${name}]: ${e.message}`;
+    return { xml: wrap('error', e.message) };
+  }
+}
+
+// o — Map агентов (режим «Оркестратор») или null
+async function runTurn(text, agent, o) {
+  const agentTxt = agent ? agentBlock(agent) : '';
+  const orchTxt = o ? orchRuntime(o) : '';
+  let pending = text, used = 0;
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const bubble = addMsg('a', '<span class="muted">…</span>');
+    const blocks = [{ text: SYSTEM }];
+    if (agentTxt) blocks.push({ text: agentTxt + (orchTxt ? '\n\n' + orchTxt : ''), cache: true });
+    blocks.push({ text: filesContext(), cache: true });
+    const hist = messages.slice(-HIST_PAIRS * 2);
+    let raf = 0, cur = '';
+    const paint = () => { raf = 0; bubble.innerHTML = renderAsst(cur) || '<span class="muted">…</span>'; const b = $('#msgs'); b.scrollTop = b.scrollHeight; };
+    let res;
+    try {
+      res = await callModel({ blocks, messages: [...hist, { role: 'user', content: pending }], maxTokens: S.maxTokens, onText: t => { cur = t; if (!raf) raf = requestAnimationFrame(paint); } });
+    } catch (e) { if (raf) cancelAnimationFrame(raf); bubble.remove(); e.firstStep = step === 0; throw e; }
+    if (raf) cancelAnimationFrame(raf); cur = res.text; paint();
+    if (res.aborted) bubble.insertAdjacentHTML('beforeend', '<br><span class="muted">[остановлено]</span>');
+    addUsage(res.usage);
+    // apply files and patches
+    const { list, errors, stats } = resolveOps(parseOps(res.text));
+    if (res.stop === 'max_tokens') addNote('⚠ Ответ обрезан по лимиту токенов — последний блок мог не сохраниться. Увеличьте Max tokens в настройках.');
+    let histAnswer = stripOps(res.text) || '(нет ответа)';
+    if (errors.length) histAnswer += '\n[не применено: ' + errors.join('; ') + ']';
+    messages.push({ role: 'user', content: pending.length > 8000 ? pending.slice(0, 8000) + '\n…[обрезано]' : pending }, { role: 'assistant', content: histAnswer });
+    messages = messages.slice(-HIST_PAIRS * 2);
+    if (list.length) {
+      const n = await applyFiles(list);
+      const parts = [];
+      if (stats.files) parts.push(`перезаписано: ${stats.files}`);
+      if (stats.patches) parts.push(`патчей: ${stats.patches}`);
+      addNote(`✓ Обновлено файлов: ${n} (${list.map(f => f.path).join(', ')})${parts.length ? ' — ' + parts.join(', ') : ''}` + (source === 'github' ? ' — не сохранено в GitHub' : ' — записано на диск'));
+    }
+    if (errors.length) addNote('⚠ Не применено (файл не изменён):\n• ' + errors.join('\n• ') + '\nПопросите модель повторить правку.');
+    if (res.aborted) return;
+    // делегирование субагентам
+    const dels = o ? parseDelegates(res.text) : [];
+    if (!dels.length) return;
+    let results = '';
+    for (const d of dels) {
+      if (used >= MAX_SUB) { results += `${LT}delegate_result agent="${d.agent}" status="skipped">\nLimit of ${MAX_SUB} subagent calls per request reached. Do not delegate anymore; finish with what you have.\n${LT}/delegate_result>\n`; continue; }
+      used++;
+      const r = await runSubagent(d.agent, d, o); results += r.xml;
+      if (r.aborted) return;
+    }
+    pending = results + `\nContinue: apply justified fixes via ${LT}file> / ${LT}patch> blocks or give the user a final report. Do not repeat delegations that already ran.`;
+  }
+  addNote('⚠ Достигнут лимит шагов оркестрации.');
+}
+
+async function send() {
+  if (busy) { abortCtl && abortCtl.abort(); return; }
+  const text = $('#prompt').value.trim(); if (!text) return;
+  if (!projectName) return toast('Сначала откройте или создайте проект', true);
+  if (!S.apiKey || !S.baseUrl) { toast('Заполните Base URL и API Key', true); return openSettings(); }
+  const idle = () => { busy = false; abortCtl = null; $('#bSend').textContent = 'Отправить'; };
+  busy = true; abortCtl = new AbortController(); $('#bSend').textContent = '■ Стоп';
+  // подгружаем выбранного агента (до очистки поля ввода)
+  let agent = null, o = null;
+  try { agent = await getAgentPrompt(); }
+  catch (e) { toast('Агент: ' + e.message, true); idle(); return; }
+  if (agent && $('#agentSel').value === '__claude') {
+    try { o = await loadOrchMeta(); }
+    catch (e) { addNote('⚠ Не удалось загрузить агентов для делегирования (' + e.message + '). Работаю по CLAUDE.md без субагентов.'); }
+  }
+  $('#prompt').value = '';
+  addMsg('u', esc(text) + (agent ? `<br><span class="muted" style="font-size:12px">🎭 ${esc(agent.label)}</span>` : ''));
+  try { await runTurn(text, agent, o); }
+  catch (e) { addMsg('e', esc(e.message)); if (e.firstStep) $('#prompt').value = text; }
+  finally { idle(); }
+}
+
 $('#bSend').onclick = send;
 $('#prompt').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
 $('#bClear').onclick = () => { messages = []; $('#msgs').innerHTML = ''; addNote('Чат очищен.'); };
@@ -959,7 +1083,7 @@ document.querySelectorAll('#srcSeg button').forEach(b => b.onclick = () => {
   source = b.dataset.src; lsSet('studio.source', source);
   files = new Map(); baseline = new Map(); history = []; projectName = ''; localRoot = null; closeEditor();
   renderTree(); updateUI(); schedulePreview(0);
-  if (source === 'github') loadGhProjects();
+  if (source === 'github') loadGhProjects(undefined, true);
 });
 $('#bOpenDir').onclick = openLocalDir;
 $('#bNewLocal').onclick = newLocalProject;
@@ -994,7 +1118,8 @@ window.addEventListener('resize', applyLayout);
 /* ====================== init ====================== */
 applyLayout(); renderDash(); renderTree(); updateUI(); renderAgents();
 addNote(hasFS ? 'Выберите источник файлов слева и откройте или создайте проект.' : 'Выбор локальной папки недоступен в этом браузере — используйте режим GitHub или Chrome.');
-if (source === 'github') loadGhProjects();
+if (source === 'github') loadGhProjects(undefined, true);
+renderAgents();
 loadAgents();
 if (!S.apiKey) setTimeout(() => toast('Укажите API Key в ⚙ Настройках'), 600);
 </script>
