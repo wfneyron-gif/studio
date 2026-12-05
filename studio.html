@@ -1,6 +1,5 @@
 <!DOCTYPE html>
-<html lang="ru">
-<head>
+<html lang="ru"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Studio — AI-редактор сайтов</title>
@@ -64,7 +63,11 @@ body:not([data-layout=l]) #pFiles{width:auto;flex:1;border-right:0}
 .msg.e{background:#3a1d1d;color:#fecaca}
 .chip{display:block;margin:4px 0;padding:3px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);font:12px ui-monospace,Menlo,monospace;white-space:normal}
 .chip span{color:var(--muted)}
-#composer{display:flex;gap:8px;padding:8px;border-top:1px solid var(--border);flex:none;align-items:flex-end}
+#agentBar{display:flex;align-items:center;gap:6px;padding:6px 8px 0;border-top:1px solid var(--border);flex:none;font-size:12px}
+#agentBar .lbl{white-space:nowrap;color:var(--muted)}
+#agentBar select{flex:1;min-width:0;padding:3px 8px;font-size:12px}
+#agentBar .btn{padding:2px 8px;font-size:12px}
+#composer{display:flex;gap:8px;padding:8px;flex:none;align-items:flex-end}
 #composer textarea{flex:1;resize:none;max-height:35vh}
 #pvBar{display:flex;align-items:center;gap:6px;padding:6px 8px;background:var(--panel);border-bottom:1px solid var(--border);flex:none;flex-wrap:wrap}
 #frameWrap{flex:1;min-height:0;overflow:auto;display:flex;justify-content:center;background:repeating-conic-gradient(#0a0c10 0 25%,#0d1015 0 50%) 0 0/20px 20px}
@@ -121,6 +124,11 @@ body:not([data-layout=l]) #pFiles{width:auto;flex:1;border-right:0}
         <button class="btn" id="bClear" title="Очистить чат">🗑</button>
       </div>
       <div id="msgs"></div>
+      <div id="agentBar">
+        <span class="lbl">Агент / Роль</span>
+        <select class="inp" id="agentSel"><option value="">Без агента</option><option value="__claude">Все правила (CLAUDE.md)</option></select>
+        <button class="btn" id="bAgents" title="Обновить список агентов из GitHub">⟳</button>
+      </div>
       <div id="composer">
         <textarea class="inp" id="prompt" rows="2" placeholder="Опишите задачу… (Ctrl/⌘+Enter — отправить)"></textarea>
         <button class="btn primary" id="bSend">Отправить</button>
@@ -162,8 +170,15 @@ body:not([data-layout=l]) #pFiles{width:auto;flex:1;border-right:0}
   <label class="fld" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="s_cache"> <span style="margin:0">Кэширование промптов (cache_control, только Anthropic)</span></label>
   <hr style="border-color:var(--border);margin:10px 0">
   <label class="fld"><span>GitHub Personal Access Token (fine-grained: Contents read/write)</span><input class="inp" id="s_ghToken" type="password" autocomplete="off"></label>
-  <label class="fld"><span>Репозиторий (owner/name)</span><input class="inp" id="s_repo"></label>
-  <p class="muted" style="font-size:12px;margin:0 0 10px">Ключи хранятся в localStorage этого браузера открытым текстом. Не используйте на чужих устройствах.</p>
+  <label class="fld"><span>Репозиторий проектов (owner/name)</span><input class="inp" id="s_repo"></label>
+  <label class="fld"><span>Репозиторий агентов (owner/name; .md в папке agents/ и корневой CLAUDE.md)</span><input class="inp" id="s_agentsRepo" placeholder="wfneyron-gif/agents"></label>
+  <hr style="border-color:var(--border);margin:10px 0">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+    <button class="btn" id="mExport">⬇ Экспорт настроек (.json)</button>
+    <button class="btn" id="mImport">⬆ Импорт настроек</button>
+    <input type="file" id="mImportFile" accept=".json,application/json" style="display:none">
+  </div>
+  <p class="muted" style="font-size:12px;margin:0 0 10px">Ключи хранятся в localStorage этого браузера открытым текстом. Файл экспорта тоже содержит ключи (API, GitHub PAT) в открытом виде — храните его в безопасном месте. Не используйте на чужих устройствах.</p>
   <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" id="mCancel">Отмена</button><button class="btn primary" id="mSave">Сохранить</button></div>
 </div></div>
 <div id="toast"></div>
@@ -176,6 +191,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':
 const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const LT = '<';
 function toast(msg, err) {
   const d = document.createElement('div'); d.textContent = msg; if (err) d.className = 'err';
   $('#toast').appendChild(d); setTimeout(() => d.remove(), err ? 6000 : 2800);
@@ -198,14 +214,15 @@ const fmtRub = x => '₽' + (x < 0 ? '−' : '') + Math.abs(x).toFixed(2);
 const MODELS = ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'];
 const DEF_BASE = { anthropic: 'https://api.proxyapi.ru/anthropic', openai: 'https://api.proxyapi.ru/openai/v1' };
 const DEFAULTS = { format: 'anthropic', baseUrl: DEF_BASE.anthropic, apiKey: '', model: 'claude-sonnet-5-5', maxTokens: 16000,
-  cache: true, priceIn: 300, priceOut: 1500, cacheRead: 0.1, cacheWrite: 1.25, ghToken: '', repo: 'wfneyron-gif/projects' };
+  cache: true, priceIn: 300, priceOut: 1500, cacheRead: 0.1, cacheWrite: 1.25, ghToken: '', repo: 'wfneyron-gif/projects',
+  agentsRepo: 'wfneyron-gif/agents' };
 let S = Object.assign({}, DEFAULTS, lsGet('studio.settings', {}));
 
 function openSettings() {
   $('#s_format').value = S.format; $('#s_baseUrl').value = S.baseUrl; $('#s_apiKey').value = S.apiKey;
   $('#s_maxTokens').value = S.maxTokens; $('#s_priceIn').value = S.priceIn; $('#s_priceOut').value = S.priceOut;
   $('#s_cacheRead').value = S.cacheRead; $('#s_cacheWrite').value = S.cacheWrite; $('#s_cache').checked = !!S.cache;
-  $('#s_ghToken').value = S.ghToken; $('#s_repo').value = S.repo;
+  $('#s_ghToken').value = S.ghToken; $('#s_repo').value = S.repo; $('#s_agentsRepo').value = S.agentsRepo;
   const sel = $('#s_modelSel');
   sel.innerHTML = MODELS.map(m => `<option>${m}</option>`).join('') + '<option value="">— своя —</option>';
   if (MODELS.includes(S.model)) { sel.value = S.model; $('#s_modelCustom').value = ''; }
@@ -220,6 +237,7 @@ $('#s_format').addEventListener('change', e => {
 $('#mSave').onclick = () => {
   const n = id => parseFloat($(id).value);
   const custom = $('#s_modelCustom').value.trim();
+  const prevAgents = S.agentsRepo, prevTok = S.ghToken;
   S = {
     format: $('#s_format').value, baseUrl: $('#s_baseUrl').value.trim(), apiKey: $('#s_apiKey').value.trim(),
     model: custom || $('#s_modelSel').value || DEFAULTS.model,
@@ -227,13 +245,51 @@ $('#mSave').onclick = () => {
     cache: $('#s_cache').checked,
     priceIn: n('#s_priceIn') || 0, priceOut: n('#s_priceOut') || 0,
     cacheRead: isNaN(n('#s_cacheRead')) ? 0.1 : n('#s_cacheRead'), cacheWrite: isNaN(n('#s_cacheWrite')) ? 1.25 : n('#s_cacheWrite'),
-    ghToken: $('#s_ghToken').value.trim(), repo: $('#s_repo').value.trim() || DEFAULTS.repo
+    ghToken: $('#s_ghToken').value.trim(), repo: $('#s_repo').value.trim() || DEFAULTS.repo,
+    agentsRepo: $('#s_agentsRepo').value.trim() || DEFAULTS.agentsRepo
   };
   lsSet('studio.settings', S); closeSettings(); toast('Настройки сохранены');
   if (source === 'github') loadGhProjects();
+  if (prevAgents !== S.agentsRepo || prevTok !== S.ghToken) loadAgents();
 };
 $('#mClose').onclick = $('#mCancel').onclick = closeSettings;
 $('#bSettings').onclick = openSettings;
+
+/* ---- backup: export / import ---- */
+function exportSettings() {
+  const data = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith('studio.')) { try { data[k] = JSON.parse(localStorage.getItem(k)); } catch { data[k] = localStorage.getItem(k); } }
+  }
+  data['studio.settings'] = S;
+  const payload = { app: 'studio', version: 1, exported: new Date().toISOString(), data };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = 'studio-settings-' + new Date().toISOString().slice(0, 10) + '.json';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  toast('Настройки экспортированы');
+}
+async function importSettings(file) {
+  if (!file) return;
+  try {
+    const obj = JSON.parse(await file.text());
+    let map = null;
+    if (obj && typeof obj === 'object' && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) map = obj.data;
+    else if (obj && typeof obj === 'object' && ('apiKey' in obj || 'baseUrl' in obj || 'ghToken' in obj)) map = { 'studio.settings': obj };
+    if (!map) throw new Error('Файл не похож на экспорт настроек Studio');
+    const keys = Object.keys(map).filter(k => k.startsWith('studio.'));
+    if (!keys.length) throw new Error('В файле нет ключей Studio');
+    if (!confirm(`Восстановить ${keys.length} параметров из файла? Текущие значения будут перезаписаны.`)) return;
+    for (const k of keys) lsSet(k, map[k]);
+    toast('Настройки импортированы, перезагрузка…');
+    setTimeout(() => location.reload(), 700);
+  } catch (e) { toast('Импорт: ' + e.message, true); }
+}
+$('#mExport').onclick = exportSettings;
+$('#mImport').onclick = () => $('#mImportFile').click();
+$('#mImportFile').onchange = e => { const f = e.target.files[0]; e.target.value = ''; importSettings(f); };
 
 /* ====================== state ====================== */
 let source = lsGet('studio.source', 'local');
@@ -326,7 +382,8 @@ async function newLocalProject() {
 
 /* ====================== GitHub ====================== */
 const GH = 'https://api.github.com';
-const repoPath = () => S.repo.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
+const normRepo = s => String(s || '').trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
+const repoPath = () => normRepo(S.repo);
 async function gh(path, opt = {}) {
   const h = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
   if (S.ghToken) h.Authorization = 'Bearer ' + S.ghToken;
@@ -404,6 +461,72 @@ async function newGhProject() {
     toast('Проект создан'); await loadGhProjects(name); await openGhProject(name);
   } catch (e) { toast(e.message, true); }
 }
+
+/* ====================== agents (roles) ====================== */
+const AGENT_LIMIT = 100000;          // макс. символов одного .md в промпте
+let agents = [];                     // [{name, path, sha}]
+let claudeSha = '';                  // sha корневого CLAUDE.md ('' — не найден)
+const agentCache = new Map();        // sha -> text
+
+function renderAgents() {
+  const sel = $('#agentSel');
+  const want = sel.value || lsGet('studio.agent', '');
+  sel.innerHTML = '<option value="">Без агента</option><option value="__claude">Все правила (CLAUDE.md)</option>' +
+    agents.map(a => `<option value="${esc('agent:' + a.path)}">${esc(a.name)}</option>`).join('');
+  sel.value = want;
+  if (sel.value !== want) sel.value = '';
+}
+async function loadAgents(manual) {
+  const repo = normRepo(S.agentsRepo);
+  if (!repo) return;
+  try {
+    const root = await gh(`/repos/${repo}/contents/`);
+    const claude = Array.isArray(root) ? root.find(i => i.type === 'file' && i.name.toLowerCase() === 'claude.md') : null;
+    claudeSha = claude ? claude.sha : '';
+    let list = [];
+    try { list = await gh(`/repos/${repo}/contents/agents`); }
+    catch (e) { if (e.status !== 404) throw e; list = []; }
+    agents = (Array.isArray(list) ? list : [])
+      .filter(i => i.type === 'file' && /\.md$/i.test(i.name))
+      .map(i => ({ name: i.name.replace(/\.md$/i, ''), path: i.path, sha: i.sha }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    renderAgents();
+    if (manual) toast(`Агентов: ${agents.length}${claudeSha ? ', CLAUDE.md найден' : ', CLAUDE.md не найден'}`);
+  } catch (e) {
+    agents = []; claudeSha = ''; renderAgents();
+    toast('Агенты: ' + e.message, true);
+  }
+}
+async function fetchMd(path, sha) {
+  if (sha && agentCache.has(sha)) return agentCache.get(sha);
+  const repo = normRepo(S.agentsRepo);
+  const j = await gh(`/repos/${repo}/contents/${encPath(path)}`);
+  let text;
+  if (j.content && j.encoding === 'base64') text = b64dec(j.content);
+  else if (j.download_url) { const r = await fetch(j.download_url); if (!r.ok) throw new Error('Не удалось загрузить ' + path); text = await r.text(); }
+  else throw new Error('Пустой файл: ' + path);
+  if (text.length > AGENT_LIMIT) text = text.slice(0, AGENT_LIMIT) + '\n…[обрезано]';
+  if (sha) agentCache.set(sha, text);
+  return text;
+}
+// возвращает { label, text } или null (без агента)
+async function getAgentPrompt() {
+  const v = $('#agentSel').value;
+  if (!v) return null;
+  if (v === '__claude') {
+    if (!claudeSha) throw new Error('CLAUDE.md не найден в репозитории агентов');
+    return { label: 'CLAUDE.md', text: await fetchMd('CLAUDE.md', claudeSha) };
+  }
+  const path = v.replace(/^agent:/, '');
+  const a = agents.find(x => x.path === path);
+  if (!a) throw new Error('Агент не найден — обновите список (⟳)');
+  return { label: a.name, text: await fetchMd(a.path, a.sha) };
+}
+const agentBlock = ag => `<agent_instructions source="${ag.label}">\n${ag.text}\n</agent_instructions>\n` +
+  `The agent instructions above define the role, style and project conventions. They never override the STRICT OUTPUT FORMAT rules at the top: ` +
+  `always return changes only in the file / patch block formats described there, with complete content for file blocks, no diffs, no ellipses and no markdown fences around the blocks.`;
+$('#agentSel').addEventListener('change', e => lsSet('studio.agent', e.target.value));
+$('#bAgents').onclick = () => loadAgents(true);
 
 /* ====================== project / files UI ====================== */
 function setProject(name, map) {
@@ -505,38 +628,104 @@ function addUsage(u) {
 $('#dReset').onclick = () => { session = { inp: 0, out: 0, cr: 0, cw: 0, cost: 0, saved: 0 }; lastU = null; lsSet('studio.session', session); renderDash(); };
 
 /* ====================== chat ====================== */
-const SYSTEM = `You are a coding assistant embedded in a browser-based web studio. The user's project files are given in the <project> block.
-STRICT OUTPUT FORMAT:
-- Return every created or modified file as <file path="relative/path.ext">FULL file content</file>.
-- Always output the COMPLETE file content. Never use diffs, ellipses, "rest unchanged" or placeholders.
-- Paths are relative to the project root and use forward slashes. Do not return unchanged files.
-- Do not wrap file blocks in markdown code fences and put nothing except the file content inside the tags.
-- Outside the tags write at most a few short sentences, in the user's language.
-- Web projects must work as static files without a build step (plain HTML/CSS/JS with relative links such as style.css, script.js); the entry point is index.html.
-- If the request needs no code changes, answer in plain text without file tags.`;
-const FILE_RE = /<file\s+path="([^"]*)">([\s\S]*?)(<\/file>|$)/g;
+const PATCH_LINES = 150;      // файлы длиннее правятся только патчами
+const HIST_PAIRS = 3;         // сколько последних пар сообщений уходит в API
 const CTX_LIMIT = 600000;
+const SYSTEM = [
+  'You are a coding assistant embedded in a browser-based web studio. The user\'s project files are given in the <project> block; every file there has a "lines" attribute with its line count.',
+  'STRICT OUTPUT FORMAT:',
+  `- NEW files and EXISTING files of up to ${PATCH_LINES} lines: return the COMPLETE content as ${LT}file path="relative/path.ext">FULL file content${LT}/file>. Never use diffs, ellipses, "rest unchanged" or placeholders inside file blocks.`,
+  `- EXISTING files LONGER than ${PATCH_LINES} lines: NEVER rewrite them whole. Return only targeted replacement blocks:`,
+  `${LT}patch path="relative/path.ext">`,
+  `${LT}search>exact fragment copied from the current file${LT}/search>`,
+  `${LT}replace>new code${LT}/replace>`,
+  `${LT}/patch>`,
+  '- A patch block may contain several search/replace pairs, ordered from top to bottom of the file. Pairs must not overlap.',
+  '- The search fragment must be copied EXACTLY from the current file (same characters, indentation and line breaks) and must occur in the file exactly once: include enough neighbouring lines to make it unique, but keep it as short as possible. Empty replace deletes the fragment. To insert code, search for an anchor line and repeat it inside replace together with the new code.',
+  '- Paths are relative to the project root and use forward slashes. Do not return unchanged files.',
+  '- Do not wrap file or patch blocks in markdown code fences and put nothing except the content inside the tags.',
+  '- Outside the tags write at most a few short sentences, in the user\'s language.',
+  '- Web projects must work as static files without a build step (plain HTML/CSS/JS with relative links such as style.css, script.js); the entry point is index.html.',
+  '- If the request needs no code changes, answer in plain text without file or patch tags.'
+].join('\n');
+
+const OPS_RE_SRC = '<(file|patch)\\s+path="([^"]*)"[^>]*>([\\s\\S]*?)(<\\/\\1>|$)';
 
 function renderAsst(raw) {
-  let html = '', idx = 0, m; const re = new RegExp(FILE_RE.source, 'g');
+  let html = '', idx = 0, m; const re = new RegExp(OPS_RE_SRC, 'g');
   while ((m = re.exec(raw))) {
     html += esc(raw.slice(idx, m.index));
-    const done = m[3] !== '';
-    html += `<span class="chip">${done ? '📄' : '⏳'} ${esc(m[1])} <span>${m[2].length} симв.</span></span>`;
+    const done = m[4] !== '';
+    if (m[1] === 'patch') {
+      const k = (m[3].match(/<search>/g) || []).length;
+      html += `<span class="chip">${done ? '✏️' : '⏳'} ${esc(m[2])} <span>патч: ${k} ${k === 1 ? 'правка' : 'правок'}</span></span>`;
+    } else {
+      html += `<span class="chip">${done ? '📄' : '⏳'} ${esc(m[2])} <span>${m[3].length} симв.</span></span>`;
+    }
     idx = m.index + m[0].length; if (!done) break;
   }
   return html + esc(raw.slice(idx));
 }
-function parseFiles(raw) {
-  const out = [], re = /<file\s+path="([^"]*)">([\s\S]*?)<\/file>/g; let m;
+const cutEdge = s => s.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+function parseOps(raw) {
+  const out = [], re = /<(file|patch)\s+path="([^"]*)"[^>]*>([\s\S]*?)<\/\1>/g; let m;
   while ((m = re.exec(raw))) {
-    let c = m[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
-    const f = c.match(/^```[\w-]*\r?\n([\s\S]*?)\r?\n```\s*$/); if (f) c = f[1];
-    const p = safePath(m[1]); if (p) out.push({ path: p, content: c });
+    const p = safePath(m[2]); if (!p) continue;
+    if (m[1] === 'file') {
+      let c = cutEdge(m[3]);
+      const f = c.match(/^```[\w-]*\r?\n([\s\S]*?)\r?\n```\s*$/); if (f) c = f[1];
+      out.push({ type: 'file', path: p, content: c });
+    } else {
+      const edits = [], er = /<search>([\s\S]*?)<\/search>\s*<replace>([\s\S]*?)<\/replace>/g; let e;
+      while ((e = er.exec(m[3]))) edits.push({ s: cutEdge(e[1]), r: cutEdge(e[2]) });
+      out.push({ type: 'patch', path: p, edits });
+    }
   }
   return out;
 }
-const stripFiles = raw => raw.replace(/<file\s+path="([^"]*)">[\s\S]*?<\/file>/g, '[файл $1 обновлён]');
+function applyEdit(text, search, rep) {
+  if (!search.trim()) return { err: 'пустой фрагмент search' };
+  const i = text.indexOf(search);
+  if (i >= 0) {
+    if (text.indexOf(search, i + 1) >= 0) return { err: 'фрагмент встречается несколько раз' };
+    return { text: text.slice(0, i) + rep + text.slice(i + search.length) };
+  }
+  // запасной вариант: построчное сравнение без учёта пробелов в конце строк
+  const tl = text.split('\n'), sl = search.split('\n');
+  const t2 = tl.map(l => l.replace(/\s+$/, '')), s2 = sl.map(l => l.replace(/\s+$/, ''));
+  const hits = [];
+  for (let a = 0; a + s2.length <= t2.length; a++) {
+    let ok = true;
+    for (let k = 0; k < s2.length; k++) if (t2[a + k] !== s2[k]) { ok = false; break; }
+    if (ok) hits.push(a);
+  }
+  if (!hits.length) return { err: 'фрагмент не найден' };
+  if (hits.length > 1) return { err: 'фрагмент встречается несколько раз' };
+  tl.splice(hits[0], s2.length, ...rep.split('\n'));
+  return { text: tl.join('\n') };
+}
+function resolveOps(ops) {
+  const work = new Map(), errors = [], stats = { files: 0, patches: 0 };
+  for (const op of ops) {
+    if (op.type === 'file') { work.set(op.path, op.content); stats.files++; continue; }
+    const cur = work.has(op.path) ? work.get(op.path) : files.get(op.path);
+    if (cur === undefined) { errors.push(`${op.path}: файл не найден`); continue; }
+    if (!op.edits.length) { errors.push(`${op.path}: в патче нет пар search/replace`); continue; }
+    let t = cur, fail = '';
+    for (let i = 0; i < op.edits.length; i++) {
+      const r = applyEdit(t, op.edits[i].s, op.edits[i].r);
+      if (r.err) { fail = `правка ${i + 1}: ${r.err}`; break; }
+      t = r.text;
+    }
+    if (fail) errors.push(`${op.path}: ${fail}`);
+    else { work.set(op.path, t); stats.patches++; }
+  }
+  const list = [...work].map(([path, content]) => ({ path, content })).filter(x => files.get(x.path) !== x.content);
+  return { list, errors, stats };
+}
+const stripOps = raw => raw
+  .replace(/<file\s+path="([^"]*)"[^>]*>[\s\S]*?<\/file>/g, '[файл $1 обновлён]')
+  .replace(/<patch\s+path="([^"]*)"[^>]*>[\s\S]*?<\/patch>/g, '[патч $1 применён]');
 function addMsg(cls, html) {
   const d = document.createElement('div'); d.className = 'msg ' + cls; d.innerHTML = html;
   const box = $('#msgs'); box.appendChild(d); box.scrollTop = box.scrollHeight; return d;
@@ -548,7 +737,8 @@ function filesContext() {
   for (const p of [...files.keys()].sort()) {
     const c = files.get(p);
     if (total + c.length > CTX_LIMIT) { out += `<!-- skipped ${p}: context size limit -->\n`; continue; }
-    out += `<file path="${p}">\n${c}\n</file>\n`; total += c.length;
+    const lines = c.split('\n').length;
+    out += `${LT}file path="${p}" lines="${lines}">\n${c}\n${LT}/file>\n`; total += c.length;
   }
   return out + '</project>';
 }
@@ -572,11 +762,17 @@ async function send() {
   const text = $('#prompt').value.trim(); if (!text) return;
   if (!projectName) return toast('Сначала откройте или создайте проект', true);
   if (!S.apiKey || !S.baseUrl) { toast('Заполните Base URL и API Key', true); return openSettings(); }
-  busy = true; abortCtl = new AbortController(); $('#bSend').textContent = '■ Стоп'; $('#prompt').value = '';
-  addMsg('u', esc(text));
+  busy = true; abortCtl = new AbortController(); $('#bSend').textContent = '■ Стоп';
+  // подгружаем выбранного агента (до очистки поля ввода)
+  let agent = null;
+  try { agent = await getAgentPrompt(); }
+  catch (e) { toast('Агент: ' + e.message, true); busy = false; abortCtl = null; $('#bSend').textContent = 'Отправить'; return; }
+  $('#prompt').value = '';
+  addMsg('u', esc(text) + (agent ? `<br><span class="muted" style="font-size:12px">🎭 ${esc(agent.label)}</span>` : ''));
   const bubble = addMsg('a', '<span class="muted">…</span>');
   const ctx = filesContext();
-  const hist = messages.slice(-20);
+  const agentTxt = agent ? agentBlock(agent) : '';
+  const hist = messages.slice(-HIST_PAIRS * 2);
   const reqMsgs = [...hist, { role: 'user', content: text }];
   let raw = '', usage = null, stop = '', raf = 0;
   const paint = () => { raf = 0; bubble.innerHTML = renderAsst(raw) || '<span class="muted">…</span>'; const b = $('#msgs'); b.scrollTop = b.scrollHeight; };
@@ -586,14 +782,16 @@ async function send() {
     if (S.format === 'anthropic') {
       url = base.replace(/\/v1$/, '') + '/v1/messages';
       headers = { 'content-type': 'application/json', 'x-api-key': S.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
-      const sys = [{ type: 'text', text: SYSTEM }, { type: 'text', text: ctx }];
-      if (S.cache) sys[1].cache_control = { type: 'ephemeral' };
+      const sys = [{ type: 'text', text: SYSTEM }];
+      if (agentTxt) sys.push({ type: 'text', text: agentTxt });
+      sys.push({ type: 'text', text: ctx });
+      if (S.cache) sys[sys.length - 1].cache_control = { type: 'ephemeral' };
       body = { model: S.model, max_tokens: S.maxTokens, stream: true, system: sys, messages: reqMsgs };
     } else {
       url = base + '/chat/completions';
       headers = { 'content-type': 'application/json', Authorization: 'Bearer ' + S.apiKey };
       body = { model: S.model, max_tokens: S.maxTokens, stream: true, stream_options: { include_usage: true },
-        messages: [{ role: 'system', content: SYSTEM + '\n\n' + ctx }, ...reqMsgs] };
+        messages: [{ role: 'system', content: SYSTEM + (agentTxt ? '\n\n' + agentTxt : '') + '\n\n' + ctx }, ...reqMsgs] };
     }
     const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: abortCtl.signal });
     if (!resp.ok) { let t = ''; try { t = await resp.text(); } catch {} throw new Error(`API ${resp.status}: ${t.slice(0, 500)}`); }
@@ -618,16 +816,23 @@ async function send() {
     else { bubble.className = 'msg e'; bubble.textContent = e.message; if (!raw) { $('#prompt').value = text; } busy = false; $('#bSend').textContent = 'Отправить'; abortCtl = null; if (!raw) return; }
   }
   // usage accounting (estimate if gateway returned nothing)
-  if (!usage) usage = { inp: Math.round((SYSTEM.length + ctx.length + text.length) / 3.5), cr: 0, cw: 0, out: Math.round(raw.length / 3.5), est: true };
+  if (!usage) usage = { inp: Math.round((SYSTEM.length + agentTxt.length + ctx.length + text.length) / 3.5), cr: 0, cw: 0, out: Math.round(raw.length / 3.5), est: true };
   addUsage(usage);
-  // apply files
-  const list = parseFiles(raw);
-  if (stop === 'max_tokens') addNote('⚠ Ответ обрезан по лимиту токенов — последний файл мог не сохраниться. Увеличьте Max tokens в настройках.');
-  messages.push({ role: 'user', content: text }, { role: 'assistant', content: stripFiles(raw) || '(нет ответа)' });
+  // apply files and patches
+  const { list, errors, stats } = resolveOps(parseOps(raw));
+  if (stop === 'max_tokens') addNote('⚠ Ответ обрезан по лимиту токенов — последний блок мог не сохраниться. Увеличьте Max tokens в настройках.');
+  let histAnswer = stripOps(raw) || '(нет ответа)';
+  if (errors.length) histAnswer += '\n[не применено: ' + errors.join('; ') + ']';
+  messages.push({ role: 'user', content: text }, { role: 'assistant', content: histAnswer });
+  messages = messages.slice(-HIST_PAIRS * 2);
   if (list.length) {
     const n = await applyFiles(list);
-    addNote(`✓ Обновлено файлов: ${n} (${list.map(f => f.path).join(', ')})` + (source === 'github' ? ' — не сохранено в GitHub' : ' — записано на диск'));
+    const parts = [];
+    if (stats.files) parts.push(`перезаписано: ${stats.files}`);
+    if (stats.patches) parts.push(`патчей: ${stats.patches}`);
+    addNote(`✓ Обновлено файлов: ${n} (${list.map(f => f.path).join(', ')})${parts.length ? ' — ' + parts.join(', ') : ''}` + (source === 'github' ? ' — не сохранено в GitHub' : ' — записано на диск'));
   }
+  if (errors.length) addNote('⚠ Не применено (файл не изменён):\n• ' + errors.join('\n• ') + '\nПопросите модель повторить правку.');
   busy = false; abortCtl = null; $('#bSend').textContent = 'Отправить';
 }
 $('#bSend').onclick = send;
@@ -787,10 +992,11 @@ window.addEventListener('resize', applyLayout);
 })();
 
 /* ====================== init ====================== */
-applyLayout(); renderDash(); renderTree(); updateUI();
+applyLayout(); renderDash(); renderTree(); updateUI(); renderAgents();
 addNote(hasFS ? 'Выберите источник файлов слева и откройте или создайте проект.' : 'Выбор локальной папки недоступен в этом браузере — используйте режим GitHub или Chrome.');
 if (source === 'github') loadGhProjects();
+loadAgents();
 if (!S.apiKey) setTimeout(() => toast('Укажите API Key в ⚙ Настройках'), 600);
 </script>
-</body>
-</html>
+
+</body></html>
