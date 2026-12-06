@@ -51,7 +51,11 @@ body:not([data-layout=l]) #pFiles{width:auto;flex:1;border-right:0}
 #tree{flex:1;overflow:auto;padding:6px 8px;font-size:13px}
 #tree summary{cursor:pointer;padding:2px 0;color:var(--muted)}
 #tree .ind{margin-left:12px;border-left:1px solid var(--border);padding-left:6px}
-.file{padding:2px 4px;border-radius:5px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file{padding:2px 4px;border-radius:5px;cursor:pointer;display:flex;align-items:center;gap:4px}
+.file .fn{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file .fdel{flex:none;background:none;border:0;padding:0 3px;cursor:pointer;opacity:.55;color:var(--muted);font-size:12px}
+.file .fdel:hover{opacity:1;color:var(--err)}
+.file.gone .fn{color:var(--err);text-decoration:line-through}
 .file:hover{background:var(--panel2)}.file.on{background:#1d3a66}
 .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-left:6px}
 #editor{display:none;flex-direction:column;border-top:1px solid var(--border);height:45%;min-height:0}
@@ -104,11 +108,13 @@ body:not([data-layout=l]) #pFiles{width:auto;flex:1;border-right:0}
       <div class="ptitle" id="srcLocal">
         <button class="btn" id="bOpenDir">Открыть папку</button>
         <button class="btn" id="bNewLocal">＋ Новый проект</button>
+        <button class="btn" data-act="delproj" title="Удалить проект (папку целиком)">🗑</button>
       </div>
       <div class="ptitle" id="srcGh" style="display:none">
         <select class="inp" id="ghSelect" style="flex:1;min-width:120px"></select>
         <button class="btn" id="bGhRefresh" title="Обновить список">⟳</button>
         <button class="btn" id="bNewGh">＋ Новый проект</button>
+        <button class="btn" data-act="delproj" title="Удалить проект из репозитория">🗑</button>
       </div>
       <div id="tree"></div>
       <div id="editor">
@@ -310,6 +316,9 @@ const TEXT_RE = /\.(html?|css|scss|less|js|mjs|cjs|jsx|ts|tsx|json|md|txt|svg|xm
 const isTextName = n => (TEXT_RE.test(n) || n === '.htaccess') && !/^\.env/i.test(n) && !/secret/i.test(n);
 
 const dirtyPaths = () => source !== 'github' ? [] : [...files.keys()].filter(p => files.get(p) !== baseline.get(p));
+// GitHub: файлы, которые были в репозитории (baseline), но удалены в редакторе — удалятся при «Сохранить в GitHub»
+const delPaths = () => source !== 'github' ? [] : [...baseline.keys()].filter(p => !files.has(p));
+const pendingCount = () => dirtyPaths().length + delPaths().length;
 
 function safePath(p) {
   p = String(p).trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
@@ -329,6 +338,10 @@ async function writeLocal(path, content) {
 async function deleteLocal(path) {
   const parts = path.split('/'); const name = parts.pop();
   try { await (await dirFor(parts, false)).removeEntry(name); } catch {}
+}
+async function removeLocal(path) { // как deleteLocal, но с ошибкой наружу
+  const parts = path.split('/'); const name = parts.pop();
+  await (await dirFor(parts, false)).removeEntry(name);
 }
 async function scanDir(dh, prefix, out) {
   for await (const [name, h] of dh.entries()) {
@@ -433,7 +446,7 @@ async function openGhProject(name) {
 async function saveToGh() {
   if (source !== 'github' || !projectName) return;
   if (!S.ghToken) { toast('Укажите GitHub PAT в настройках', true); return openSettings(); }
-  const list = dirtyPaths(); if (!list.length) return;
+  const list = dirtyPaths(), dels = delPaths(); if (!list.length && !dels.length) return;
   const repo = repoPath(); let ok = 0;
   $('#bSaveGh').disabled = true;
   try {
@@ -451,8 +464,23 @@ async function saveToGh() {
       }
       shas.set(p, res.content.sha); baseline.set(p, files.get(p)); ok++;
     }
+    for (const p of dels) { // удаление файлов из репозитория (DELETE contents, нужен sha)
+      const url = `/repos/${repo}/contents/${encPath(projectName + '/' + p)}`;
+      const body = { message: `studio(${projectName}): delete ${p}`, sha: shas.get(p), branch: ghBranch };
+      try {
+        if (!body.sha) body.sha = (await gh(url + '?ref=' + encodeURIComponent(ghBranch))).sha;
+        try { await gh(url, { method: 'DELETE', body: JSON.stringify(body) }); }
+        catch (e) {
+          if (e.status === 409 || e.status === 422) {
+            body.sha = (await gh(url + '?ref=' + encodeURIComponent(ghBranch))).sha;
+            await gh(url, { method: 'DELETE', body: JSON.stringify(body) });
+          } else throw e;
+        }
+      } catch (e) { if (e.status !== 404) throw e; } // 404 — уже удалён в репозитории
+      shas.delete(p); baseline.delete(p); ok++;
+    }
     toast(`Сохранено в GitHub: ${ok}`);
-  } catch (e) { toast(`Сохранено ${ok} из ${list.length}. ${e.message}`, true); }
+  } catch (e) { toast(`Сохранено ${ok} из ${list.length + dels.length}. ${e.message}`, true); }
   updateUI(); renderTree();
 }
 async function newGhProject() {
@@ -465,6 +493,58 @@ async function newGhProject() {
     toast('Проект создан'); await loadGhProjects(name); await openGhProject(name);
   } catch (e) { toast(e.message, true); }
 }
+
+function clearProject() {
+  files = new Map(); baseline = new Map(); shas = new Map(); history = []; messages = []; projectName = ''; localRoot = null;
+  $('#msgs').innerHTML = ''; addNote('Проект удалён. Откройте или создайте другой.');
+  closeEditor(); renderTree(); updateUI(); schedulePreview(0);
+}
+async function deleteProject() {
+  if (!projectName) return toast('Сначала откройте проект', true);
+  const name = projectName;
+  if (source === 'local') {
+    if (!localRoot) return toast('Проект не открыт', true);
+    if (!confirm(`УДАЛИТЬ ПАПКУ ПРОЕКТА «${name}» вместе со всем содержимым?\n\nДействие необратимо: файлы будут стёрты с диска.`)) return;
+    try {
+      toast(`Выберите РОДИТЕЛЬСКУЮ папку проекта «${name}» для подтверждения`);
+      const parent = await showDirectoryPicker({ mode: 'readwrite' });
+      let h; try { h = await parent.getDirectoryHandle(name); } catch { return toast(`В выбранной папке нет «${name}»`, true); }
+      if (!(await h.isSameEntry(localRoot))) return toast('Это не папка открытого проекта — удаление отменено', true);
+      await parent.removeEntry(name, { recursive: true });
+      clearProject(); toast(`Проект «${name}» удалён`);
+    } catch (e) { if (e.name !== 'AbortError') toast('Ошибка: ' + e.message, true); }
+    return;
+  }
+  if (!S.ghToken) { toast('Укажите GitHub PAT в настройках', true); return openSettings(); }
+  const repo = repoPath();
+  try {
+    toast('Получаю список файлов проекта…');
+    const branch = (await gh(`/repos/${repo}`)).default_branch;
+    const root = await gh(`/repos/${repo}/git/trees/${encodeURIComponent(branch)}`);
+    const node = root.tree.find(t => t.path === name && t.type === 'tree');
+    if (!node) return toast('Папка проекта не найдена в репозитории', true);
+    const tree = await gh(`/repos/${repo}/git/trees/${node.sha}?recursive=1`);
+    const blobs = tree.tree.filter(t => t.type === 'blob');
+    if (!confirm(`УДАЛИТЬ ПРОЕКТ «${name}» из репозитория ${repo}?\n\nБудет удалено файлов: ${blobs.length}${tree.truncated ? ' (список усечён — возможно, придётся повторить)' : ''}. Каждый файл — отдельный коммит.`)) return;
+    let ok = 0;
+    for (const t of blobs) {
+      const url = `/repos/${repo}/contents/${encPath(name + '/' + t.path)}`;
+      const body = { message: `studio(${name}): delete project`, sha: t.sha, branch };
+      try { await gh(url, { method: 'DELETE', body: JSON.stringify(body) }); }
+      catch (e) {
+        if (e.status === 409 || e.status === 422) {
+          body.sha = (await gh(url + '?ref=' + encodeURIComponent(branch))).sha;
+          await gh(url, { method: 'DELETE', body: JSON.stringify(body) });
+        } else if (e.status !== 404) throw e;
+      }
+      if (++ok % 10 === 0) toast(`Удалено ${ok} из ${blobs.length}…`);
+    }
+    clearProject(); lsSet('studio.lastProject', '');
+    toast(`Проект «${name}» удалён (файлов: ${ok})`);
+    await loadGhProjects();
+  } catch (e) { toast('Ошибка: ' + e.message, true); loadGhProjects($('#ghSelect').value); }
+}
+document.querySelectorAll('[data-act=delproj]').forEach(b => b.onclick = deleteProject);
 
 /* ====================== agents (roles) ====================== */
 const AGENT_LIMIT = 100000;          // макс. символов одного .md в промпте
@@ -541,9 +621,10 @@ function setProject(name, map) {
 }
 function renderTree() {
   const el = $('#tree');
-  if (!files.size) { el.innerHTML = '<div class="muted" style="padding:6px">Проект не открыт</div>'; return; }
+  const gone = new Set(delPaths());
+  if (!files.size && !gone.size) { el.innerHTML = '<div class="muted" style="padding:6px">Проект не открыт</div>'; return; }
   const root = { d: {}, f: [] };
-  for (const p of [...files.keys()].sort()) {
+  for (const p of [...files.keys(), ...gone].sort()) {
     const parts = p.split('/'); let n = root;
     for (let i = 0; i < parts.length - 1; i++) n = (n.d[parts[i]] ??= { d: {}, f: [] });
     n.f.push(p);
@@ -552,10 +633,26 @@ function renderTree() {
   const walk = (n, pre) => Object.keys(n.d).sort().map(k => {
     const path = pre + k;
     return `<details data-p="${esc(path)}" ${closedDirs.has(path) ? '' : 'open'}><summary>📁 ${esc(k)}</summary><div class="ind">${walk(n.d[k], path + '/')}</div></details>`;
-  }).join('') + n.f.map(p => `<div class="file ${p === openFile ? 'on' : ''}" data-f="${esc(p)}" title="${esc(p)}">📄 ${esc(p.split('/').pop())}${dirty.has(p) ? '<i class="dot"></i>' : ''}</div>`).join('');
+  }).join('') + n.f.map(p => {
+    const g = gone.has(p);
+    return `<div class="file ${p === openFile ? 'on' : ''}${g ? ' gone' : ''}" data-f="${esc(p)}" title="${esc(p)}"><span class="fn">📄 ${esc(p.split('/').pop())}${dirty.has(p) ? '<i class="dot"></i>' : ''}</span>` +
+      (g ? `<button class="fdel" data-undel="${esc(p)}" title="Вернуть файл (отменить удаление)">↩</button>` : `<button class="fdel" data-del="${esc(p)}" title="Удалить файл">🗑</button>`) + '</div>';
+  }).join('');
   el.innerHTML = walk(root, '');
 }
-$('#tree').addEventListener('click', e => { const f = e.target.closest('[data-f]'); if (f) openEditor(f.dataset.f); });
+$('#tree').addEventListener('click', async e => {
+  const del = e.target.closest('[data-del]');
+  if (del) {
+    const p = del.dataset.del;
+    const msg = source === 'github' ? `Удалить файл «${p}»?\n\nОн будет помечен к удалению и исчезнет из репозитория после «Сохранить в GitHub» (до этого можно откатить).`
+      : `Удалить файл «${p}» с диска?\n\nМожно откатить кнопкой «Откатить правку».`;
+    if (confirm(msg)) { await applyFiles([], [p]); toast('Файл удалён' + (source === 'github' ? ' (до сохранения в GitHub)' : '')); }
+    return;
+  }
+  const und = e.target.closest('[data-undel]');
+  if (und) { const p = und.dataset.undel; if (baseline.has(p)) { files.set(p, baseline.get(p)); renderTree(); updateUI(); schedulePreview(); } return; }
+  const f = e.target.closest('[data-f]'); if (f && files.has(f.dataset.f)) openEditor(f.dataset.f);
+});
 $('#tree').addEventListener('toggle', e => { const d = e.target; if (d.dataset && d.dataset.p) d.open ? closedDirs.delete(d.dataset.p) : closedDirs.add(d.dataset.p); }, true);
 function openEditor(p) {
   openFile = p; $('#editor').style.display = 'flex'; $('#edName').textContent = p; $('#edText').value = files.get(p) ?? ''; renderTree();
@@ -565,7 +662,7 @@ $('#edClose').onclick = closeEditor;
 $('#edApply').onclick = async () => { if (openFile) { await applyFiles([{ path: openFile, content: $('#edText').value }]); toast('Применено'); } };
 
 function updateUI() {
-  const n = dirtyPaths().length;
+  const n = pendingCount();
   $('#projLabel').textContent = projectName ? `📂 ${projectName}${n ? ' • не сохранено: ' + n : ''}` : '';
   const sb = $('#bSaveGh');
   sb.disabled = !(source === 'github' && n > 0);
@@ -579,17 +676,22 @@ function updateUI() {
 }
 
 /* ====================== apply / undo ====================== */
-async function applyFiles(list) {
+async function applyFiles(list, dels = []) {
   history.push(new Map(files)); if (history.length > 30) history.shift();
-  let n = 0;
+  let n = 0, nd = 0;
   for (const { path, content } of list) {
     try { if (source === 'local' && localRoot) await writeLocal(path, content); files.set(path, content); n++; }
     catch (e) { toast(`Не записан ${path}: ${e.message}`, true); }
   }
-  if (!n) history.pop();
-  if (openFile && files.has(openFile)) $('#edText').value = files.get(openFile);
+  for (const path of dels) {
+    if (!files.has(path)) continue;
+    try { if (source === 'local' && localRoot) await removeLocal(path); files.delete(path); nd++; }
+    catch (e) { toast(`Не удалён ${path}: ${e.message}`, true); }
+  }
+  if (!n && !nd) history.pop();
+  if (openFile && !files.has(openFile)) closeEditor(); else if (openFile) $('#edText').value = files.get(openFile);
   renderTree(); updateUI(); schedulePreview();
-  return n;
+  return { n, nd };
 }
 async function undo() {
   const snap = history.pop(); if (!snap) return;
@@ -646,6 +748,7 @@ const SYSTEM = [
   `${LT}/patch>`,
   '- A patch block may contain several search/replace pairs, ordered from top to bottom of the file. Pairs must not overlap.',
   '- The search fragment must be copied EXACTLY from the current file (same characters, indentation and line breaks) and must occur in the file exactly once: include enough neighbouring lines to make it unique, but keep it as short as possible. Empty replace deletes the fragment. To insert code, search for an anchor line and repeat it inside replace together with the new code.',
+  `- To DELETE an existing file return a self-closing tag ${LT}delete path="relative/path.ext" /> (no content). Delete only files the user asked to remove or that you made obsolete; never delete index.html unless explicitly asked.`,
   '- Paths are relative to the project root and use forward slashes. Do not return unchanged files.',
   '- Do not wrap file or patch blocks in markdown code fences and put nothing except the content inside the tags.',
   '- Outside the tags write at most a few short sentences, in the user\'s language.',
@@ -653,7 +756,7 @@ const SYSTEM = [
   '- If the request needs no code changes, answer in plain text without file or patch tags.'
 ].join('\n');
 
-const OPS_RE_SRC = '<(file|patch)\\s+path="([^"]*)"[^>]*>([\\s\\S]*?)(<\\/\\1>|$)|<delegate\\b((?:\\s+\\w+="[^"]*")+)\\s*\\/?>';
+const OPS_RE_SRC = '<(file|patch)\\s+path="([^"]*)"[^>]*>([\\s\\S]*?)(<\\/\\1>|$)|<delegate\\b((?:\\s+\\w+="[^"]*")+)\\s*\\/?>|<delete\\s+path="([^"]*)"\\s*\\/?>';
 
 function renderAsst(raw) {
   let html = '', idx = 0, m; const re = new RegExp(OPS_RE_SRC, 'g');
@@ -662,6 +765,10 @@ function renderAsst(raw) {
     if (m[5] !== undefined) { // <delegate .../>
       const a = attrsOf(m[5]);
       html += `<span class="chip">⚡ делегирует: ${esc(a.agent || '?')} <span>${esc(a.files || '')}</span></span>`;
+      idx = m.index + m[0].length; continue;
+    }
+    if (m[6] !== undefined) { // <delete path="..." />
+      html += `<span class="chip">🗑 ${esc(m[6])} <span>удаление</span></span>`;
       idx = m.index + m[0].length; continue;
     }
     const done = m[4] !== '';
@@ -677,8 +784,9 @@ function renderAsst(raw) {
 }
 const cutEdge = s => s.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
 function parseOps(raw) {
-  const out = [], re = /<(file|patch)\s+path="([^"]*)"[^>]*>([\s\S]*?)<\/\1>/g; let m;
+  const out = [], re = /<(file|patch)\s+path="([^"]*)"[^>]*>([\s\S]*?)<\/\1>|<delete\s+path="([^"]*)"\s*\/?>/g; let m;
   while ((m = re.exec(raw))) {
+    if (m[4] !== undefined) { const dp = safePath(m[4]); if (dp) out.push({ type: 'delete', path: dp }); continue; }
     const p = safePath(m[2]); if (!p) continue;
     if (m[1] === 'file') {
       let c = cutEdge(m[3]);
@@ -714,9 +822,15 @@ function applyEdit(text, search, rep) {
   return { text: tl.join('\n') };
 }
 function resolveOps(ops) {
-  const work = new Map(), errors = [], stats = { files: 0, patches: 0 };
+  const work = new Map(), dels = new Set(), errors = [], stats = { files: 0, patches: 0, deletes: 0 };
   for (const op of ops) {
-    if (op.type === 'file') { work.set(op.path, op.content); stats.files++; continue; }
+    if (op.type === 'delete') {
+      if (files.has(op.path) || work.has(op.path)) { work.delete(op.path); dels.add(op.path); stats.deletes++; }
+      else errors.push(`${op.path}: файл для удаления не найден`);
+      continue;
+    }
+    if (op.type === 'file') { work.set(op.path, op.content); dels.delete(op.path); stats.files++; continue; }
+    if (dels.has(op.path)) { errors.push(`${op.path}: файл удалён ранее в этом ответе`); continue; }
     const cur = work.has(op.path) ? work.get(op.path) : files.get(op.path);
     if (cur === undefined) { errors.push(`${op.path}: файл не найден`); continue; }
     if (!op.edits.length) { errors.push(`${op.path}: в патче нет пар search/replace`); continue; }
@@ -730,11 +844,12 @@ function resolveOps(ops) {
     else { work.set(op.path, t); stats.patches++; }
   }
   const list = [...work].map(([path, content]) => ({ path, content })).filter(x => files.get(x.path) !== x.content);
-  return { list, errors, stats };
+  return { list, errors, stats, dels: [...dels].filter(p => files.has(p)) };
 }
 const stripOps = raw => raw
   .replace(/<file\s+path="([^"]*)"[^>]*>[\s\S]*?<\/file>/g, '[файл $1 обновлён]')
-  .replace(/<patch\s+path="([^"]*)"[^>]*>[\s\S]*?<\/patch>/g, '[патч $1 применён]');
+  .replace(/<patch\s+path="([^"]*)"[^>]*>[\s\S]*?<\/patch>/g, '[патч $1 применён]')
+  .replace(/<delete\s+path="([^"]*)"\s*\/?>/g, '[файл $1 удалён]');
 function addMsg(cls, html) {
   const d = document.createElement('div'); d.className = 'msg ' + cls; d.innerHTML = html;
   const box = $('#msgs'); box.appendChild(d); box.scrollTop = box.scrollHeight; return d;
@@ -907,18 +1022,19 @@ async function runTurn(text, agent, o) {
     if (res.aborted) bubble.insertAdjacentHTML('beforeend', '<br><span class="muted">[остановлено]</span>');
     addUsage(res.usage);
     // apply files and patches
-    const { list, errors, stats } = resolveOps(parseOps(res.text));
+    const { list, errors, stats, dels: delList } = resolveOps(parseOps(res.text));
     if (res.stop === 'max_tokens') addNote('⚠ Ответ обрезан по лимиту токенов — последний блок мог не сохраниться. Увеличьте Max tokens в настройках.');
     let histAnswer = stripOps(res.text) || '(нет ответа)';
     if (errors.length) histAnswer += '\n[не применено: ' + errors.join('; ') + ']';
     messages.push({ role: 'user', content: pending.length > 8000 ? pending.slice(0, 8000) + '\n…[обрезано]' : pending }, { role: 'assistant', content: histAnswer });
     messages = messages.slice(-HIST_PAIRS * 2);
-    if (list.length) {
-      const n = await applyFiles(list);
+    if (list.length || delList.length) {
+      const { n, nd } = await applyFiles(list, delList);
       const parts = [];
       if (stats.files) parts.push(`перезаписано: ${stats.files}`);
       if (stats.patches) parts.push(`патчей: ${stats.patches}`);
-      addNote(`✓ Обновлено файлов: ${n} (${list.map(f => f.path).join(', ')})${parts.length ? ' — ' + parts.join(', ') : ''}` + (source === 'github' ? ' — не сохранено в GitHub' : ' — записано на диск'));
+      if (nd) parts.push(`удалено: ${nd} (${delList.join(', ')})`);
+      addNote((n ? `✓ Обновлено файлов: ${n} (${list.map(f => f.path).join(', ')})` : '✓ Выполнено') + (parts.length ? ' — ' + parts.join(', ') : '') + (source === 'github' ? ' — не сохранено в GitHub' : ' — записано на диск'));
     }
     if (errors.length) addNote('⚠ Не применено (файл не изменён):\n• ' + errors.join('\n• ') + '\nПопросите модель повторить правку.');
     if (res.aborted) return;
@@ -1079,7 +1195,7 @@ $('#bTilda').onclick = async () => {
 /* ====================== source switch / layout ====================== */
 document.querySelectorAll('#srcSeg button').forEach(b => b.onclick = () => {
   if (b.dataset.src === source) return;
-  if (dirtyPaths().length && !confirm('Есть несохранённые изменения. Переключить источник?')) return;
+  if (pendingCount() && !confirm('Есть несохранённые изменения. Переключить источник?')) return;
   source = b.dataset.src; lsSet('studio.source', source);
   files = new Map(); baseline = new Map(); history = []; projectName = ''; localRoot = null; closeEditor();
   renderTree(); updateUI(); schedulePreview(0);
